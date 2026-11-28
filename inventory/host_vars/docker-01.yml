@@ -1,2 +1,2 @@
-server:
-  timezone: Europe/Tirane
+env:
+  SERVER_TIMEZONE: Europe/Tirane

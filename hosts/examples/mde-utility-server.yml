@@ -1,4 +1,4 @@
-profile: multi_deployment
+profile: deployment_server
 env:
   ENABLE_MDE: 'true'
   MDE_MODE: active

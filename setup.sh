@@ -22,7 +22,7 @@ Usage:
   sudo ./setup.sh --profile docker_host --only ssh_hardening,unattended_upgrades,fail2ban --non-interactive --plan
 
 Options:
-  --profile <name>         Profile to run: basic|docker_host|multi_deployment|deployment_compose
+  --profile <name>         Profile to run: basic|docker_host|deployment_server
   --config <path>          Host config file (.yml/.yaml)
   --non-interactive        Do not prompt; fail on missing required values
   --apply                  Apply changes
@@ -108,44 +108,41 @@ source "$ROOT_DIR/tasks/90-post/post_setup.sh"
 
 source "$ROOT_DIR/profiles/basic.sh"
 source "$ROOT_DIR/profiles/docker_host.sh"
-source "$ROOT_DIR/profiles/multi_deployment.sh"
-source "$ROOT_DIR/profiles/deployment_compose.sh"
+source "$ROOT_DIR/profiles/deployment_server.sh"
 
-target_user_repo() {
-  echo "/home/$DEFAULT_USER/provision"
+root_copy_dir() {
+  echo "/opt/provision"
 }
 
-sync_repo_for_handoff() {
-  local target_repo
-  target_repo="$(target_user_repo)"
+sync_root_copy() {
+  local root_copy
+  root_copy="$(root_copy_dir)"
 
-  if [[ "$ROOT_DIR" == "$target_repo" ]]; then
-    log_info "Already running from handoff workspace $target_repo"
-    return 0
+  if [[ -L "$root_copy" ]] || { [[ -e "$root_copy" ]] && [[ "$(stat -c '%U' "$root_copy")" != "root" ]]; }; then
+    log_error "Refusing to use $root_copy: it is a symlink or not owned by root"
+    return 1
   fi
 
-  log_info "Syncing repository to $target_repo for handoff"
-  mkdir -p "$target_repo"
-  chown "$DEFAULT_USER:$DEFAULT_USER" "$target_repo"
-  chmod 750 "$target_repo"
-
-  if rsync -a --delete --exclude "provision-servers/" --filter "P /hosts/*.local.yml" --filter "P /reports/" "$ROOT_DIR/" "$target_repo/"; then
-    chown -R "$DEFAULT_USER:$DEFAULT_USER" "$target_repo"
-    log_info "Repository synced to $target_repo"
-    return 0
+  log_info "Syncing repository to root-owned copy $root_copy"
+  install -d -m 755 -o root -g root "$root_copy"
+  if ! rsync -a --delete --no-owner --no-group --exclude "/.git/" --exclude "provision-servers/" --filter "P /hosts/*.local.yml" --filter "P /reports/" "$ROOT_DIR/" "$root_copy/"; then
+    log_error "Failed to sync repository to $root_copy"
+    return 1
   fi
-
-  log_error "Failed to sync repository to $target_repo"
-  return 1
+  chown -R root:root "$root_copy"
+  chmod -R go-w "$root_copy"
+  chmod 755 "$root_copy/setup.sh"
+  find "$root_copy/hosts" -maxdepth 1 -name '*.local.yml' -exec chmod 600 {} +
+  log_info "Repository synced to $root_copy"
 }
 
-handoff_to_user_repo() {
-  local target_repo
-  local handoff_args=("--handoff" "--profile" "$PROVISION_PROFILE")
-  target_repo="$(target_user_repo)"
+handoff_to_root_copy() {
+  local root_copy
+  local handoff_args=("--handoff" "--profile" "$PROVISION_PROFILE" "--apply")
+  root_copy="$(root_copy_dir)"
 
   if is_plan_mode; then
-    log_info "Plan mode: skipping handoff to $target_repo"
+    log_info "Plan mode: skipping handoff to $root_copy"
     return 0
   fi
 
@@ -154,25 +151,18 @@ handoff_to_user_repo() {
     return 0
   fi
 
-  if [[ "$HANDOFF_COMPLETE" == "true" ]]; then
-    log_info "Handoff already complete; continuing from $ROOT_DIR"
+  if [[ "$HANDOFF_COMPLETE" == "true" || "$ROOT_DIR" == "$root_copy" ]]; then
+    log_info "Running from $ROOT_DIR"
     return 0
   fi
 
-  if [[ "$ROOT_DIR" == "$target_repo" ]]; then
-    log_info "Already executing from target workspace $target_repo"
-    return 0
-  fi
+  sync_root_copy
 
-  ensure_forge_workspace_ready
-  sync_repo_for_handoff
-
-  handoff_args+=("--apply")
   [[ "$PROVISION_NON_INTERACTIVE" == "true" ]] && handoff_args+=("--non-interactive")
-  [[ -n "$CLI_CONFIG" ]] && handoff_args+=("--config" "$CLI_CONFIG")
+  [[ -n "$CLI_CONFIG" ]] && handoff_args+=("--config" "$(realpath "$CLI_CONFIG")")
 
-  log_info "Re-launching setup from $target_repo"
-  exec "$target_repo/setup.sh" "${handoff_args[@]}"
+  log_info "Re-launching setup from $root_copy"
+  exec "$root_copy/setup.sh" "${handoff_args[@]}"
 }
 
 bootstrap_yq() {
@@ -221,14 +211,12 @@ if [[ "$INTERACTIVE_DEFAULT" == "true" ]]; then
   echo "Select provisioning profile:"
   echo "1) basic"
   echo "2) docker_host"
-  echo "3) multi_deployment"
-  echo "4) deployment_compose"
-  read -rp "Enter choice [1-4, default 2]: " _profile_choice
+  echo "3) deployment_server"
+  read -rp "Enter choice [1-3, default 2]: " _profile_choice
   case "${_profile_choice:-2}" in
     1) PROVISION_PROFILE="basic" ;;
     2) PROVISION_PROFILE="docker_host" ;;
-    3) PROVISION_PROFILE="multi_deployment" ;;
-    4) PROVISION_PROFILE="deployment_compose" ;;
+    3) PROVISION_PROFILE="deployment_server" ;;
     *) echo "Invalid choice"; exit 1 ;;
   esac
 fi
@@ -273,7 +261,7 @@ if [[ -n "$CLI_ONLY" ]]; then
   done
 fi
 
-handoff_to_user_repo
+handoff_to_root_copy
 
 if [[ ${#SELECTED_TASKS[@]} -gt 0 ]]; then
   echo "Starting tasks: ${SELECTED_TASKS[*]} (profile=$PROVISION_PROFILE mode=$PROVISION_MODE)"
@@ -285,8 +273,7 @@ run_profile() {
   case "$PROVISION_PROFILE" in
     basic) profile_basic ;;
     docker_host) profile_docker_host ;;
-    multi_deployment) profile_multi_deployment ;;
-    deployment_compose) profile_deployment_compose ;;
+    deployment_server) profile_deployment_server ;;
     *)
       log_error "Unknown profile: $PROVISION_PROFILE"
       exit 1

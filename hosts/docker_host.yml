@@ -28,7 +28,7 @@ env:
   DOCKER_GPG_URL: https://download.docker.com/linux/ubuntu/gpg
   DOCKER_PACKAGES: 'docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin'
   PORTAINER_PULL_IMAGE: 'false'
-  PORTAINER_BIND: 127.0.0.1
+  PORTAINER_BIND_ADDRESS: 127.0.0.1
   PORTAINER_HTTP_PORT: ''
 
   ENABLE_FAIL2BAN: 'true'

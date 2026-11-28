@@ -42,6 +42,10 @@ prompt_forge_password_if_needed() {
   fi
 
   if [[ "${PROVISION_NON_INTERACTIVE:-false}" == "true" ]]; then
+    if [[ "${FORGE_REQUIRE_PASSWORD:-true}" =~ ^(false|no|0)$ ]]; then
+      log_status "skipped" "prompt_forge_password_if_needed" "no password for $DEFAULT_USER and FORGE_REQUIRE_PASSWORD is false: $DEFAULT_USER cannot use password sudo"
+      return 0
+    fi
     log_status "failed" "prompt_forge_password_if_needed" "non-interactive mode cannot prompt for a password for $DEFAULT_USER"
     return 1
   fi
@@ -67,14 +71,6 @@ prompt_forge_password_if_needed() {
     log_status "changed" "prompt_forge_password_if_needed" "password set for $DEFAULT_USER"
     return 0
   done
-}
-
-ensure_forge_workspace_ready() {
-  log_info "Preparing forge workspace prerequisites for $DEFAULT_USER"
-  ensure_user "$DEFAULT_USER"
-  ensure_group_exists sudo
-  ensure_user_in_group "$DEFAULT_USER" sudo
-  ensure_directory "/home/$DEFAULT_USER/.ssh" "700" "$DEFAULT_USER:$DEFAULT_USER"
 }
 
 read_forge_ssh_key() {
@@ -141,5 +137,36 @@ run_user_forge() {
       ensure_line_in_file "$auth_file" "$key"
     done
   fi
+  ensure_deploy_authorized_keys "$auth_file"
   prompt_forge_ssh_keys
+}
+
+ensure_deploy_authorized_keys() {
+  local auth_file="$1"
+  local keys=() key line_number=0 invalid=0
+  while IFS= read -r key || [[ -n "$key" ]]; do
+    line_number=$((line_number + 1))
+    key="${key%$'\r'}"
+    key="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$key")"
+    [[ -z "$key" ]] && continue
+    if ! is_valid_ssh_public_key "$key"; then
+      log_status "failed" "ensure_deploy_authorized_keys" "DEPLOY_AUTHORIZED_KEYS line $line_number is not a valid ssh public key"
+      invalid=$((invalid + 1))
+      continue
+    fi
+    keys+=("$key")
+  done <<<"${DEPLOY_AUTHORIZED_KEYS:-}"
+
+  if [[ "$invalid" -gt 0 ]]; then
+    return 1
+  fi
+  if [[ "${#keys[@]}" -eq 0 ]]; then
+    log_status "skipped" "ensure_deploy_authorized_keys" "DEPLOY_AUTHORIZED_KEYS not set"
+    return 0
+  fi
+
+  ensure_authorized_keys_file
+  for key in "${keys[@]}"; do
+    ensure_line_in_file "$auth_file" "$key"
+  done
 }

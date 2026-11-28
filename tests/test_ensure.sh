@@ -23,6 +23,18 @@ second="$ENSURE_LAST_STATUS"
 [[ "$first" == "changed" ]]
 [[ "$second" == "ok" ]]
 
+ensure_line_in_file "$f" "hell"
+[[ "$ENSURE_LAST_STATUS" == "changed" ]]
+[[ "$(grep -cx 'hell' "$f")" == "1" ]]
+
+CRON_DIR="$TMP/cron.d"
+mkdir -p "$CRON_DIR"
+ensure_cron_job "provision-test" "0 3 * * *" "true"
+[[ "$ENSURE_LAST_STATUS" == "changed" ]]
+[[ "$(cat "$CRON_DIR/provision-test")" == $'SHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin\n0 3 * * * root true' ]]
+ensure_cron_job "provision-test" "0 3 * * *" "true"
+[[ "$ENSURE_LAST_STATUS" == "ok" ]]
+
 BACKUP_DIR="$TMP/backups"
 
 b="$TMP/block.conf"

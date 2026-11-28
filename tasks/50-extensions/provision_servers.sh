@@ -8,13 +8,7 @@ provision_servers_repo_url() {
   echo "${PROVISION_SERVERS_REPO_URL:-git@github.com:snet-al/provision-servers.git}"
 }
 
-provision_servers_profile_folder() {
-  case "${1:-}" in
-    multi_deployment) echo "deployment" ;;
-    deployment_compose) echo "deployment-compose" ;;
-    *) echo "" ;;
-  esac
-}
+PROVISION_SERVERS_STACKS="deployment deployment-compose"
 
 provision_servers_key_file() {
   echo "/home/$DEFAULT_USER/.ssh/id_ed25519"
@@ -184,49 +178,45 @@ record_provision_servers_profile() {
   fi
 }
 
+ensure_git_credentials_dir() {
+  local home="/home/$DEFAULT_USER"
+  ensure_directory "$home/.config" "700" "$DEFAULT_USER:$DEFAULT_USER"
+  ensure_directory "$home/.config/provision" "700" "$DEFAULT_USER:$DEFAULT_USER"
+  ensure_directory "$home/.config/provision/git-credentials" "700" "$DEFAULT_USER:$DEFAULT_USER"
+}
+
 run_provision_servers_setup() {
-  local repo_dir
-  local folder
-  local setup_script
-
+  local repo_dir stack setup_script
   repo_dir="$(provision_servers_repo_dir)"
-  folder="$(provision_servers_profile_folder "$PROVISION_PROFILE")"
 
-  if [[ -z "$folder" ]]; then
-    log_status "skipped" "run_provision_servers_setup" "no provision-servers mapping for profile $PROVISION_PROFILE"
-    return 0
-  fi
-
-  setup_script="$repo_dir/$folder/setup.sh"
-  if [[ ! -f "$setup_script" ]]; then
-    log_status "skipped" "run_provision_servers_setup" "missing setup script at $setup_script"
-    return 0
-  fi
-
-  if is_plan_mode; then
-    log_status "changed" "run_provision_servers_setup" "plan: would run $setup_script $PROVISION_PROFILE"
-    return 0
-  fi
-
-  if sudo -u "$DEFAULT_USER" bash "$setup_script" "$PROVISION_PROFILE"; then
+  for stack in $PROVISION_SERVERS_STACKS; do
+    setup_script="$repo_dir/$stack/setup.sh"
+    if [[ ! -f "$setup_script" ]]; then
+      log_status "failed" "run_provision_servers_setup" "missing setup script at $setup_script"
+      return 1
+    fi
+    if is_plan_mode; then
+      log_status "changed" "run_provision_servers_setup" "plan: would run $setup_script as root"
+      continue
+    fi
+    if ! bash "$setup_script" "$PROVISION_PROFILE"; then
+      log_status "failed" "run_provision_servers_setup" "$stack/setup.sh failed"
+      return 1
+    fi
     log_status "ok" "run_provision_servers_setup" "executed $setup_script"
-  else
-    log_status "failed" "run_provision_servers_setup" "private setup script failed"
-    return 1
-  fi
+  done
 }
 
 run_provision_servers_extension() {
   log_info "Running task: provision_servers_extension"
 
-  case "${PROVISION_PROFILE:-}" in
-    basic|docker_host)
-      log_status "skipped" "run_provision_servers_extension" "profile $PROVISION_PROFILE does not use provision-servers"
-      return 0
-      ;;
-  esac
+  if [[ "${PROVISION_PROFILE:-}" != "deployment_server" ]]; then
+    log_status "skipped" "run_provision_servers_extension" "profile $PROVISION_PROFILE does not use provision-servers"
+    return 0
+  fi
 
   ensure_provision_servers_repo_access
+  ensure_git_credentials_dir
   sync_provision_servers_repo
   record_provision_servers_profile
   run_provision_servers_setup

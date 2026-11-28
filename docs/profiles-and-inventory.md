@@ -47,48 +47,62 @@ Config baseline: `hosts/docker_host.yml`
 
 ---
 
-### `agents`
+### `deployment_server`
 
-Extends `basic` with Docker and the private `provision-servers` agent extension.
+The only deployment profile. Every deployment server is identical; scale out by provisioning another host with it.
 
 ```
 profile_basic
   → run_docker
-  → run_provision_servers_extension   (folder: agents/)
+  → run_portainer
+  → run_provision_servers_extension   (deployment/ then deployment-compose/, as root)
   → run_post_setup
 ```
 
 | Extra task | What it adds |
 |---|---|
 | `run_docker` | Same as `docker_host` |
-| `run_provision_servers_extension` | Generates SSH key for `DEFAULT_USER`, adds GitHub to `known_hosts`, clones/pulls `provision-servers` repo, records profile in `.server_type`, runs `agents/setup.sh` |
-| `run_post_setup` | Same as `docker_host` |
+| `run_portainer` | Portainer with the shared admin password; 9000 and 9443 public only for `PORTAINER_ALLOWED_IPS` |
+| `run_provision_servers_extension` | SSH key for `forge`, `~/.config/provision/git-credentials` (700), clones/pulls `provision-servers` as `forge`, writes `.server_type` (`deployment_server`), runs `deployment/setup.sh` and `deployment-compose/setup.sh` as root (they install their own `User=forge` systemd units) |
 
-Key defaults vs `basic`: `ENABLE_DOCKER=true`, `ENABLE_PORTAINER=false`
+Key defaults vs `basic`: `ENABLE_DOCKER=true`, `ENABLE_PORTAINER=true`, `PORTAINER_BIND_ADDRESS=0.0.0.0` (only with an allowlist),
+`SSH_PERMIT_ROOT_LOGIN=prohibit-password`, `AUTO_REBOOT=false`, `FORGE_REQUIRE_PASSWORD=false` (non-interactive runs do not fail
+because `forge` has no password; `forge` then has no password sudo).
 
-Config baseline: `hosts/agents.yml`
+Shared values go in the git-ignored `hosts/deployment_server.local.yml`:
+
+| Variable | Purpose |
+|---|---|
+| `PORTAINER_ADMIN_PASSWORD` | Shared Portainer admin password (≥ 12 chars). Or `PORTAINER_ADMIN_PASSWORD_FILE`: path of an existing file on the host |
+| `PORTAINER_ALLOWED_IPS` | Space-separated IPv4 addresses/CIDRs allowed to reach Portainer on 9000/9443 (the API server). Empty = Portainer on `127.0.0.1`, ports closed |
+| `DEPLOY_AUTHORIZED_KEYS` | Public key(s) of the API deploy user, one per line, added to `forge`'s `authorized_keys` |
+| `PROVISION_SERVERS_REPO_URL` | Optional override of the provision-servers repo |
+
+Config baseline: `hosts/deployment_server.yml`
+
+`SSH_PERMIT_ROOT_LOGIN` can go to `no` once nothing logs in as root; `ssh_hardening` refuses `no` while root still has keys
+in `/root/.ssh/authorized_keys`, so remove them first.
 
 ---
 
-### `multi_deployment`
+### Migrating from `multi_deployment` / `deployment_compose`
 
-Identical task pipeline to `agents` but maps to the `deployment/` folder inside the `provision-servers` repo.
+Those profiles were removed. Move each existing server by hand, in this order:
 
-```
-profile_basic
-  → run_docker
-  → run_provision_servers_extension   (folder: deployment/)
-  → run_post_setup
-```
-
-The only difference from `agents` is the sub-folder resolved by `provision_servers_profile_folder()`:
-
-| Profile | Repo folder |
-|---|---|
-| `agents` | `agents/` |
-| `multi_deployment` | `deployment/` |
-
-Config baseline: `hosts/multi_deployment.yml`
+1. Make sure the provision-servers version that supports one server running both stacks (and ships
+   `bin/migrate-server.sh`) is merged.
+2. Copy the server's `hosts/multi_deployment.local.yml` / `hosts/deployment_compose.local.yml` (if any) to
+   `hosts/deployment_server.local.yml` in the checkout you run from, and add `PORTAINER_ADMIN_PASSWORD`,
+   `PORTAINER_ALLOWED_IPS` and `DEPLOY_AUTHORIZED_KEYS`. Keep `SSH_PERMIT_ROOT_LOGIN: prohibit-password` while Forge or
+   anything else still logs in as root.
+3. Run `sudo ./setup.sh --profile deployment_server --non-interactive --apply` from that checkout (or orchestrate with
+   `user: root` and `profile: deployment_server`). It writes `.server_type` = `deployment_server`, runs both stack setups
+   as root (they install the watcher and repo pull units), starts Portainer and copies provision to `/opt/provision`.
+4. As `forge`, run provision-servers' `bin/migrate-server.sh` (see that repo for its steps).
+5. Check: `systemctl status provision-deployment-watcher provision-deployment-compose-watcher`, Portainer login from the
+   API server, `sudo ufw status`, `grep -A8 provision:portainer-docker-user /etc/ufw/after.rules`.
+6. Optional: add the sudoers rule from the README and switch the inventory entry to `user: forge`.
+7. Remove the old `hosts/multi_deployment*.yml` / `hosts/deployment_compose*.yml` local files from the server.
 
 ---
 
@@ -118,7 +132,11 @@ Config precedence (highest → lowest):
 | `SMTP_DOMAIN` | Sender domain for the SMTP relay; the task is skipped while empty |
 | `ENABLE_FAIL2BAN` | Toggle fail2ban on/off |
 | `ENABLE_MDE` | Toggle Microsoft Defender install (default `false`) |
-| `PROVISION_SERVERS_REPO_URL` | Git URL for the private `provision-servers` repo (agents/multi_deployment) |
+| `PROVISION_SERVERS_REPO_URL` | Git URL for the private `provision-servers` repo (`deployment_server`) |
+| `PORTAINER_BIND_ADDRESS` / `PORTAINER_ALLOWED_IPS` | Portainer bind address and the IPv4 allowlist for its port |
+| `PORTAINER_ADMIN_PASSWORD` / `PORTAINER_ADMIN_PASSWORD_FILE` | Shared Portainer admin password (local config only) |
+| `DEPLOY_AUTHORIZED_KEYS` | Extra public keys for `DEFAULT_USER`, one per line |
+| `FORGE_REQUIRE_PASSWORD` | `false` = non-interactive runs do not fail when `DEFAULT_USER` has no password |
 
 ---
 
@@ -135,9 +153,17 @@ groups:
 hosts:
   <host-alias>:
     host: <IP or hostname>
-    user: <ssh user>
+    user: <ssh user>          # root: upload + run; other: sudo -n /opt/provision/setup.sh
     profile: <profile name>
 ```
+
+Per-host vars are `env:` maps in `inventory/group_vars/<group>.yml` and `inventory/host_vars/<host-alias>.yml`.
+For `user: root` runs, `orchestrate.sh` merges `hosts/<profile>.local.yml` from the control machine, then every group
+file of the host, then its host file (later wins), and writes the result as `hosts/<profile>.local.yml` of the uploaded
+copy, which ends up as `/opt/provision/hosts/<profile>.local.yml` (root, 600). When the merge is empty nothing is written and
+the host keeps its existing local config. Runs with another user use that installed config as is.
+
+`orchestrate.sh` exits non-zero when any host fails; per-host JSON reports land in `reports/orchestrate/<timestamp>/`.
 
 `lib/inventory.sh` exposes two functions:
 
@@ -145,6 +171,7 @@ hosts:
 |---|---|
 | `inventory_to_json <file>` | Normalises `.json` or `.yml`/`.yaml` inventory to JSON (requires `yq` for YAML) |
 | `inventory_select_hosts <file> <limit>` | Resolves a `--limit` value to a list of `name host user profile` rows. Matches a single host alias first; falls back to a group name |
+| `inventory_host_env_json <file> <host> [base]` | Merges `base`, the host's `group_vars` and its `host_vars` into one `{env: {...}}` |
 
 **`--limit` resolution**
 
@@ -215,6 +242,7 @@ Creates the operational system user and sets up SSH access.
 - Ensures the `sudo` group exists and adds the user to it
 - Creates `~/.ssh/` with mode `700` and correct ownership
 - For each key in `USER_SSH_KEYS[]`: appends it to `~/.ssh/authorized_keys` (idempotent, one key per line)
+- For each line of `DEPLOY_AUTHORIZED_KEYS`: validates it and appends it the same way (also in non-interactive mode); fails on an invalid key
 
 **Config variables**
 
@@ -222,6 +250,8 @@ Creates the operational system user and sets up SSH access.
 |---|---|---|
 | `DEFAULT_USER` | `forge` | Username to create |
 | `USER_SSH_KEYS` | `[]` | Bash array of public key strings to authorize |
+| `DEPLOY_AUTHORIZED_KEYS` | _(empty)_ | Public keys (one per line) of the API deploy user that rsyncs/sshes as `DEFAULT_USER` |
+| `FORGE_REQUIRE_PASSWORD` | `true` (`false` in `deployment_server`) | Non-interactive runs fail when `DEFAULT_USER` has no password unless this is `false` |
 
 ---
 
@@ -245,7 +275,7 @@ Enforces a hardened SSH daemon configuration.
 | Variable | Default | Purpose |
 |---|---|---|
 | `SSH_PORT` | `22` | Port sshd listens on |
-| `SSH_PERMIT_ROOT_LOGIN` | `no` (`prohibit-password` in `multi_deployment`/`deployment_compose`) | `yes`/`no`/`prohibit-password`. Forge-managed hosts need `prohibit-password` (set it in `.local.yml`) |
+| `SSH_PERMIT_ROOT_LOGIN` | `no` (`prohibit-password` in `deployment_server`) | `yes`/`no`/`prohibit-password`. Forge-managed hosts need `prohibit-password` (set it in `.local.yml`) |
 | `SSH_PASSWORD_AUTH` | `no` | `yes`/`no` |
 | `SSH_X11_FORWARDING` | `no` | `yes`/`no` |
 | `SSH_MAX_AUTH_TRIES` | `3` | Max authentication attempts per connection |
@@ -264,6 +294,10 @@ Configures `ufw` with sensible defaults.
 - Sets default incoming/outgoing policies
 - Enables ufw if not already active
 - Opens each port/service in `UFW_ALLOWED_PORTS` (falls back to `UFW_ALLOWED_SERVICES`, then `22 80 443`)
+- When Portainer is enabled and `PORTAINER_ALLOWED_IPS` is set: writes a `provision:portainer-docker-user` block into
+  `/etc/ufw/after.rules` that lets `PORTAINER_HTTPS_PORT` (and `PORTAINER_HTTP_PORT` when set) through `DOCKER-USER` only from those IPv4 addresses/CIDRs and
+  drops it for everyone else (docker-published ports bypass ufw's INPUT rules), then reloads ufw. Without an allowlist the
+  block is removed. Invalid entries fail the task before anything changes
 
 **Config variables**
 
@@ -273,6 +307,7 @@ Configures `ufw` with sensible defaults.
 | `UFW_DEFAULT_OUTGOING` | `allow` | Default policy for outgoing traffic |
 | `UFW_ALLOWED_PORTS` | `22 80 443` | Space-separated ports to allow |
 | `UFW_ALLOWED_SERVICES` | _(unset)_ | Space-separated ufw service names (used when `UFW_ALLOWED_PORTS` is empty) |
+| `PORTAINER_ALLOWED_IPS` | _(empty)_ | IPv4 addresses/CIDRs allowed to reach Portainer's HTTPS port |
 
 ---
 
@@ -357,7 +392,11 @@ Deploys Portainer CE as a persistent Docker container.
 - Short-circuits when `ENABLE_PORTAINER=false` or Docker is not installed
 - Creates the named data volume if absent
 - Pulls the image when `PORTAINER_PULL_IMAGE=true`
-- Detects drift in: image tag, restart policy, HTTP/HTTPS port bindings, docker socket mount, data volume mount
+- Binds to `PORTAINER_BIND_ADDRESS`; anything other than `127.0.0.1` falls back to `127.0.0.1` while `PORTAINER_ALLOWED_IPS` is empty
+- With `PORTAINER_ADMIN_PASSWORD` writes it to `PORTAINER_ADMIN_PASSWORD_PATH` (root, 600; never logged), or uses the existing
+  `PORTAINER_ADMIN_PASSWORD_FILE`, mounts it read-only and starts Portainer with `--admin-password-file`. Portainer only uses it to
+  create the `admin` user on an empty data volume; on an initialized instance it is ignored
+- Detects drift in: image tag, restart policy, HTTP/HTTPS port bindings, docker socket mount, data volume mount, admin password file
 - Recreates the container if any drift is detected; starts it if stopped. Fails (instead of reporting success) when removing, recreating or starting it fails
 - Fails when the Docker engine is older than 28.0.0 or its version cannot be read (ports published on `127.0.0.1` can be reached by neighbouring hosts there). On such an engine it never creates or starts Portainer; it only moves an already running, public Portainer to `127.0.0.1`
 
@@ -369,8 +408,11 @@ Deploys Portainer CE as a persistent Docker container.
 | `PORTAINER_IMAGE` | `portainer/portainer-ce:latest` | Image to deploy |
 | `PORTAINER_CONTAINER_NAME` | `portainer` | Container name |
 | `PORTAINER_VOLUME_NAME` | `portainer_data` | Named volume for persistent data |
-| `PORTAINER_BIND` | `127.0.0.1` | Host IP the ports are published on. Docker bypasses ufw, so `0.0.0.0` means public |
-| `PORTAINER_HTTP_PORT` | _(empty)_ | Host port for container port 9000; empty = not published |
+| `PORTAINER_BIND_ADDRESS` | `127.0.0.1` | Host IP the ports are published on. Non-loopback needs `PORTAINER_ALLOWED_IPS` (enforced in `DOCKER-USER`) |
+| `PORTAINER_ADMIN_PASSWORD` | _(empty)_ | Shared admin password, ≥ 12 chars; local config only |
+| `PORTAINER_ADMIN_PASSWORD_FILE` | _(empty)_ | Existing password file on the host; takes precedence over `PORTAINER_ADMIN_PASSWORD` |
+| `PORTAINER_ADMIN_PASSWORD_PATH` | `/etc/provision/portainer/admin_password` | Where `PORTAINER_ADMIN_PASSWORD` is written |
+| `PORTAINER_HTTP_PORT` | _(empty)_ (`9000` in `deployment_server`) | Host port for container port 9000; empty = not published |
 | `PORTAINER_HTTPS_PORT` | `9443` | Host port mapped to container port 9443 |
 | `PORTAINER_PULL_IMAGE` | `false` | Pull latest image before run |
 
@@ -424,14 +466,17 @@ If OpenDKIM is down, mail is deferred (`451`) instead of leaving unsigned, and t
 
 ### `50-extensions/provision_servers.sh` — `run_provision_servers_extension`
 
-Bootstraps the private `provision-servers` repository onto the machine. Only runs for `agents` and `multi_deployment` profiles.
+Bootstraps the private `provision-servers` repository onto the machine. Only runs for `deployment_server`.
 
 **What it does**
 1. Generates an `ed25519` SSH key for `DEFAULT_USER` if absent
 2. Adds `github.com` to `~/.ssh/known_hosts` via `ssh-keyscan`
 3. Clones or pulls the `provision-servers` repo; prompts for manual key grant in interactive mode if access fails
-4. Writes the active profile name to `.server_type` inside the repo
-5. Resolves the profile-specific sub-folder (`agents/` or `deployment/`) and runs its `setup.sh`
+4. Writes `deployment_server` to `.server_type` inside the repo
+5. Creates `/home/$DEFAULT_USER/.config/provision/git-credentials` (owned by `DEFAULT_USER`, mode 700)
+6. Runs `deployment/setup.sh` and then `deployment-compose/setup.sh` as root; they generate and install their systemd
+   units (`provision-deployment-watcher.service`, `provision-deployment-compose-watcher.service`,
+   `provision-repo-pull.service/.timer`) with `User=$DEFAULT_USER`. A missing script fails the task
 
 **Config variables**
 
@@ -458,17 +503,17 @@ No config variables.
 
 ## Profile × Task Matrix
 
-| Task | basic | docker_host | agents | multi_deployment |
-|---|:---:|:---:|:---:|:---:|
-| base | ✓ | ✓ | ✓ | ✓ |
-| user_forge | ✓ | ✓ | ✓ | ✓ |
-| ssh_hardening | ✓ | ✓ | ✓ | ✓ |
-| unattended_upgrades | ✓ | ✓ | ✓ | ✓ |
-| firewall | ✓ | ✓ | ✓ | ✓ |
-| fail2ban | ✓ | ✓ | ✓ | ✓ |
-| microsoft_defender | opt-in | opt-in | opt-in | opt-in |
-| docker | — | ✓ | ✓ | ✓ |
-| portainer | — | ✓ | — | — |
-| smtp | — | ✓ | — | — |
-| provision_servers_extension | — | — | ✓ | ✓ |
-| post_setup | — | ✓ | ✓ | ✓ |
+| Task | basic | docker_host | deployment_server |
+|---|:---:|:---:|:---:|
+| base | ✓ | ✓ | ✓ |
+| user_forge | ✓ | ✓ | ✓ |
+| ssh_hardening | ✓ | ✓ | ✓ |
+| unattended_upgrades | ✓ | ✓ | ✓ |
+| firewall | ✓ | ✓ | ✓ |
+| fail2ban | ✓ | ✓ | ✓ |
+| microsoft_defender | opt-in | opt-in | opt-in |
+| docker | — | ✓ | ✓ |
+| portainer | — | ✓ | ✓ |
+| smtp | — | ✓ | — |
+| provision_servers_extension | — | — | ✓ |
+| post_setup | ✓ | ✓ | ✓ |

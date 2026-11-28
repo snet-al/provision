@@ -138,7 +138,7 @@ ensure_file_owner() {
 ensure_line_in_file() {
   local file="$1"
   local line="$2"
-  if [[ -f "$file" ]] && grep -F -- "$line" "$file" >/dev/null 2>&1; then
+  if [[ -f "$file" ]] && grep -Fx -- "$line" "$file" >/dev/null 2>&1; then
     _set_ensure_status "ok" "ensure_line_in_file" "$line already present in $file"
     return 0
   fi
@@ -288,11 +288,10 @@ ensure_cron_job() {
   local name="$1"
   local schedule="$2"
   local command="$3"
-  local file="/etc/cron.d/$name"
-  local desired="SHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin\n$schedule root $command\n"
-  local current=""
-  [[ -f "$file" ]] && current="$(cat "$file")"
-  if [[ "$current" == "$desired" ]]; then
+  local file="${CRON_DIR:-/etc/cron.d}/$name"
+  local desired
+  desired="$(printf 'SHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin\n%s root %s\n' "$schedule" "$command")"
+  if [[ -f "$file" ]] && cmp -s "$file" <(printf '%s\n' "$desired"); then
     _set_ensure_status "ok" "ensure_cron_job" "$name already configured"
     return 0
   fi
@@ -300,7 +299,7 @@ ensure_cron_job() {
     _set_ensure_status "changed" "ensure_cron_job" "plan: would write $file"
     return 0
   fi
-  printf '%b' "$desired" > "$file"
+  printf '%s\n' "$desired" > "$file"
   chmod 0644 "$file"
   _set_ensure_status "changed" "ensure_cron_job" "updated $file"
 }

@@ -1,5 +1,59 @@
 #!/bin/bash
 
+PORTAINER_ADMIN_PASSWORD_CONTAINER_PATH="/run/portainer/admin_password"
+
+portainer_admin_password_host_file() {
+  if [[ -n "${PORTAINER_ADMIN_PASSWORD_FILE:-}" ]]; then
+    echo "$PORTAINER_ADMIN_PASSWORD_FILE"
+  elif [[ -n "${PORTAINER_ADMIN_PASSWORD:-}" ]]; then
+    echo "${PORTAINER_ADMIN_PASSWORD_PATH:-/etc/provision/portainer/admin_password}"
+  fi
+}
+
+ensure_portainer_admin_password_file() {
+  local file="$1"
+
+  if [[ -n "${PORTAINER_ADMIN_PASSWORD_FILE:-}" ]]; then
+    if [[ ! -s "$file" ]]; then
+      log_status "failed" "run_portainer" "PORTAINER_ADMIN_PASSWORD_FILE $file is missing or empty"
+      return 1
+    fi
+    log_status "ok" "run_portainer" "admin password file $file present"
+    return 0
+  fi
+
+  if [[ "${#PORTAINER_ADMIN_PASSWORD}" -lt 12 ]]; then
+    log_status "failed" "run_portainer" "PORTAINER_ADMIN_PASSWORD is shorter than the 12 characters Portainer requires"
+    return 1
+  fi
+
+  if [[ -f "$file" ]] && cmp -s "$file" <(printf '%s' "$PORTAINER_ADMIN_PASSWORD"); then
+    log_status "ok" "run_portainer" "admin password file $file up to date"
+    return 0
+  fi
+  if is_plan_mode; then
+    log_status "changed" "run_portainer" "plan: would write admin password file $file"
+    return 0
+  fi
+
+  local dir tmp_file
+  dir="$(dirname "$file")"
+  if ! install -d -m 700 "$dir"; then
+    log_status "failed" "run_portainer" "could not create $dir"
+    return 1
+  fi
+  tmp_file="$(umask 077 && mktemp "$dir/.admin_password.XXXXXX")" || {
+    log_status "failed" "run_portainer" "could not create a temp file in $dir"
+    return 1
+  }
+  if ! { printf '%s' "$PORTAINER_ADMIN_PASSWORD" > "$tmp_file" && chmod 600 "$tmp_file" && mv -f "$tmp_file" "$file"; }; then
+    rm -f "$tmp_file"
+    log_status "failed" "run_portainer" "could not write admin password file $file"
+    return 1
+  fi
+  log_status "changed" "run_portainer" "wrote admin password file $file"
+}
+
 run_portainer() {
   log_info "Running task: portainer"
   if [[ "${ENABLE_PORTAINER:-true}" =~ ^(false|no|0)$ ]]; then
@@ -17,10 +71,20 @@ run_portainer() {
   local volume="${PORTAINER_VOLUME_NAME:-portainer_data}"
   local name="${PORTAINER_CONTAINER_NAME:-portainer}"
   local image="${PORTAINER_IMAGE:-portainer/portainer-ce:latest}"
-  local bind="${PORTAINER_BIND:-127.0.0.1}"
+  local bind="${PORTAINER_BIND_ADDRESS:-127.0.0.1}"
+  if [[ "$bind" != "127.0.0.1" && -z "${PORTAINER_ALLOWED_IPS//[[:space:]]/}" ]]; then
+    log_warn "PORTAINER_BIND_ADDRESS is $bind but PORTAINER_ALLOWED_IPS is empty: binding Portainer to 127.0.0.1"
+    bind="127.0.0.1"
+  fi
   local http_port="${PORTAINER_HTTP_PORT:-}"
   local https_port="${PORTAINER_HTTPS_PORT:-9443}"
   local pull_image="${PORTAINER_PULL_IMAGE:-false}"
+  local password_file
+  password_file="$(portainer_admin_password_host_file)"
+
+  if [[ -n "$password_file" ]]; then
+    ensure_portainer_admin_password_file "$password_file" || return 1
+  fi
 
   if docker volume ls --format '{{.Name}}' | grep -Fx "$volume" >/dev/null 2>&1; then
     log_status "ok" "run_portainer" "volume $volume exists"
@@ -92,6 +156,19 @@ run_portainer() {
       log_status "changed" "run_portainer" "data volume mount drift detected"
     fi
 
+    local current_args has_password_arg=false
+    current_args="$(docker inspect --format '{{json .Args}}' "$name" 2>/dev/null || true)"
+    grep -F '"--admin-password-file"' >/dev/null 2>&1 <<<"$current_args" && has_password_arg=true
+    if [[ -n "$password_file" ]]; then
+      if [[ "$has_password_arg" != "true" ]] || ! docker inspect --format '{{json .Mounts}}' "$name" | grep -F "\"Source\":\"$password_file\"" >/dev/null 2>&1; then
+        needs_recreate=true
+        log_status "changed" "run_portainer" "admin password file drift detected"
+      fi
+    elif [[ "$has_password_arg" == "true" ]]; then
+      needs_recreate=true
+      log_status "changed" "run_portainer" "admin password file is set on $name but not configured"
+    fi
+
     if [[ "$pull_image" =~ ^(true|yes|1)$ ]]; then
       desired_image_id="$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null || true)"
       if [[ -n "$desired_image_id" && "$current_image_id" != "$desired_image_id" ]]; then
@@ -136,11 +213,17 @@ run_portainer() {
       fi
       local publish=(-p "$bind:$https_port:9443")
       [[ -n "$http_port" ]] && publish+=(-p "$bind:$http_port:9000")
+      local password_mount=() password_args=()
+      if [[ -n "$password_file" ]]; then
+        password_mount=(-v "$password_file:$PORTAINER_ADMIN_PASSWORD_CONTAINER_PATH:ro")
+        password_args=(--admin-password-file "$PORTAINER_ADMIN_PASSWORD_CONTAINER_PATH")
+      fi
       if ! docker run -d --name "$name" --restart unless-stopped \
         "${publish[@]}" \
         -v /var/run/docker.sock:/var/run/docker.sock \
         -v "$volume:/data" \
-        "$image" >/dev/null; then
+        "${password_mount[@]}" \
+        "$image" "${password_args[@]}" >/dev/null; then
         log_status "failed" "run_portainer" "docker run failed for $name (data is still in volume $volume)"
         return 1
       fi

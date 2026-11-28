@@ -56,13 +56,11 @@ The provisioning logic is being refactored into Ansible-like layers:
 ├── profiles/
 │   ├── basic.sh
 │   ├── docker_host.sh
-│   ├── agents.sh
-│   └── multi_deployment.sh
+│   └── deployment_server.sh
 ├── hosts/
 │   ├── basic.yml
 │   ├── docker_host.yml
-│   ├── agents.yml
-│   ├── multi_deployment.yml
+│   ├── deployment_server.yml
 │   └── examples/
 ├── inventory/
 │   ├── hosts.yml
@@ -81,8 +79,67 @@ The provisioning logic is being refactored into Ansible-like layers:
 
 - `basic` = base + user_forge + ssh_hardening + unattended_upgrades + firewall + fail2ban
 - `docker_host` = basic + docker + portainer + smtp + post_setup
-- `agents` = basic + docker + `provision-servers` agent extension + post_setup
-- `multi_deployment` = basic + docker + `provision-servers` deployment extension + post_setup
+- `deployment_server` = basic + docker + portainer + `provision-servers` (both `deployment/` and `deployment-compose/` stack setups, run as root) + post_setup
+
+`deployment_server` is the only deployment profile. Every deployment server is identical, so scaling out means
+provisioning one more host with the same profile. Moving a server from the removed `multi_deployment` /
+`deployment_compose` profiles is a manual checklist: `docs/profiles-and-inventory.md#migrating-from-multi_deployment--deployment_compose`.
+
+## Deployment Servers (horizontal scaling)
+
+New server, from the control machine (fresh VPS with a root ssh key):
+
+1. Put shared values in the git-ignored `hosts/deployment_server.local.yml` on the control machine:
+   `PORTAINER_ADMIN_PASSWORD` (or `PORTAINER_ADMIN_PASSWORD_FILE`, a path on the host), `DEPLOY_AUTHORIZED_KEYS`
+   (the API's public key(s), one per line), and optionally `PROVISION_SERVERS_REPO_URL`.
+2. Put per-group / per-host values in `inventory/group_vars/deployment_servers.yml` / `inventory/host_vars/<name>.yml`
+   (`env:` map), e.g. `PORTAINER_ALLOWED_IPS` (the API server IP).
+3. Add the host to the `deployment_servers` group in `inventory/hosts.yml` with `user: root`.
+4. `./orchestrate.sh --inventory inventory/hosts.yml --limit <name>`
+5. The first run stops at `provision_servers_extension` until `forge`'s generated key (printed in the log, also
+   `/home/forge/.ssh/id_ed25519.pub`) has read access to `provision-servers`. Grant it and run step 4 again.
+6. Optional: add the sudoers rule below and switch the host to `user: forge` so later re-runs need no root login.
+
+## Root / forge Model
+
+- `setup.sh` copies itself to `/opt/provision` (root:root, not writable by others; `hosts/*.local.yml` there are
+  mode 600) and re-executes from that copy; provision's own scripts never run from `/home/forge/provision`.
+- `/home/forge/provision` holds `provision-servers/`, cloned and pulled as `forge`. Provision runs its
+  `deployment/setup.sh` and `deployment-compose/setup.sh` as root; they generate and install their systemd units
+  (watchers, `provision-repo-pull.service/.timer`) with `User=forge`, so everything at runtime runs as `forge` without sudo.
+  `deployment_server` also creates `/home/forge/.config/provision/git-credentials` (forge, 700) for those units.
+  Note: those two setup scripts live in a forge-writable clone and run as root on every provision run.
+- `orchestrate.sh` with `user: root` uploads the checkout into a `mktemp -d` dir, writes the merged per-host config
+  there as `hosts/<profile>.local.yml` and runs it (which refreshes `/opt/provision`). With any other user it runs
+  `sudo -n /opt/provision/setup.sh --profile <profile> --non-interactive --apply` against the installed copy and its
+  root-owned config; nothing is uploaded. Required sudoers rule (`visudo -f /etc/sudoers.d/provision-forge`):
+
+  ```
+  forge ALL=(root) NOPASSWD: /opt/provision/setup.sh --profile deployment_server --non-interactive --apply
+  ```
+
+  The arguments are pinned on purpose: `--config` or `--only` from forge would let forge choose what root runs.
+  New provision versions and config changes are rolled out with a `user: root` run (or `sudo ./setup.sh` by an operator).
+- `deployment_server` keeps `SSH_PERMIT_ROOT_LOGIN: prohibit-password` for now. Set it to `no` once nothing logs in
+  as root any more; `ssh_hardening` refuses `no` while `/root/.ssh/authorized_keys` still has keys, so remove those first.
+
+## Portainer Shared Login
+
+`deployment_server` runs Portainer and every server gets the same admin login:
+
+- `PORTAINER_ADMIN_PASSWORD` (plain text, at least 12 characters, from a `.local.yml`) is written to
+  `/etc/provision/portainer/admin_password` (root, 600), or `PORTAINER_ADMIN_PASSWORD_FILE` points at an existing
+  file on the host. The file is mounted read-only and passed with Portainer CE's `--admin-password-file`; the value
+  never appears in tracked files, logs or `docker inspect`. The admin user is `admin`.
+- Portainer only applies it when its data volume is new. On an initialized instance it is ignored; change the
+  password in the UI per server, or start with a fresh `portainer_data` volume.
+- `PORTAINER_BIND_ADDRESS` (default `127.0.0.1`). `deployment_server` sets `0.0.0.0` and publishes
+  `PORTAINER_HTTP_PORT: '9000'` (the API uses `http://<server-ip>:9000`) and 9443, but only when
+  `PORTAINER_ALLOWED_IPS` (space-separated IPv4 addresses/CIDRs) is set; otherwise Portainer stays on `127.0.0.1`.
+- Docker-published ports bypass ufw's INPUT rules, so the firewall task writes a `DOCKER-USER` block into
+  `/etc/ufw/after.rules` that accepts the published Portainer ports (`PORTAINER_HTTPS_PORT`, and `PORTAINER_HTTP_PORT`
+  when set) only from `PORTAINER_ALLOWED_IPS` and drops them for everyone else.
+  Emptying the list removes the block. IPv4 only.
 
 ## SMTP Relay (docker_host)
 
@@ -158,8 +215,8 @@ sudo ./setup.sh --profile docker_host --only ssh_hardening,unattended_upgrades,f
 sudo ./setup.sh --profile docker_host --only ssh_hardening,unattended_upgrades,fail2ban --non-interactive --apply
 ```
 
-`--only` runs from the current checkout and skips the handoff to `/home/$DEFAULT_USER/provision`. `--plan` never installs packages; it needs `yq` and `jq` already present.
-Add `portainer` only on hosts that already run it. Per-host differences go in `hosts/<profile>.local.yml` (kept by the handoff sync).
+`--only` runs from the current checkout and skips the handoff to `/opt/provision`. `--plan` never installs packages; it needs `yq` and `jq` already present.
+Add `portainer` only on hosts that already run it. Per-host differences go in `hosts/<profile>.local.yml`; the copy in `/opt/provision/hosts/` is kept until a run from a checkout that has one replaces it.
 
 ### 3) Declarative Host Config (YAML only)
 
@@ -202,12 +259,15 @@ Provision from a laptop/control machine over SSH (no dedicated server):
 ./orchestrate.sh --inventory inventory/hosts.yml --limit docker_hosts --parallel 4
 ```
 
-`orchestrate.sh` streams a repo snapshot to remote hosts, runs `setup.sh` remotely in non-interactive mode, and collects JSON reports.
+`orchestrate.sh` runs `setup.sh` remotely in non-interactive mode (see Root / forge Model for `user: root` vs other users),
+merges per-host vars (`hosts/<profile>.local.yml` on the control machine < `inventory/group_vars/<group>.yml` <
+`inventory/host_vars/<host>.yml`, each an `env:` map) and collects JSON reports. It exits non-zero when any host fails.
+YAML inventories need `yq` (the Ubuntu `yq` package, jq syntax).
 
 ## Logging and Reports
 
 - Host log file: `/var/log/provision.log`
-- Local JSON report: `reports/<timestamp>/<hostname>.json`
+- Local JSON report: `/opt/provision/reports/<timestamp>/<hostname>.json` (or the checkout's `reports/` for `--plan` / `--only`)
 
 Example report:
 
@@ -255,7 +315,7 @@ bash tests/test_inventory.sh
 bash tests/test_profiles.sh
 bash tests/test_smtp.sh
 bash tests/test_security_tasks.sh
-bash -n setup.sh orchestrate.sh lib/*.sh tasks/10-system/*.sh tasks/20-identity/*.sh tasks/30-security/*.sh tasks/40-container/*.sh tasks/90-post/*.sh profiles/*.sh tests/*.sh
+bash -n setup.sh orchestrate.sh lib/*.sh tasks/10-system/*.sh tasks/20-identity/*.sh tasks/30-security/*.sh tasks/40-container/*.sh tasks/50-extensions/*.sh tasks/90-post/*.sh profiles/*.sh tests/*.sh
 ```
 
 - `test_config.sh` requires `yq` for YAML config parsing checks.

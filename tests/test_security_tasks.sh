@@ -11,6 +11,9 @@ source "$ROOT_DIR/tasks/30-security/ssh_hardening.sh"
 source "$ROOT_DIR/tasks/30-security/fail2ban.sh"
 source "$ROOT_DIR/tasks/40-container/docker.sh"
 source "$ROOT_DIR/tasks/40-container/portainer.sh"
+source "$ROOT_DIR/tasks/30-security/firewall.sh"
+source "$ROOT_DIR/tasks/20-identity/user_forge.sh"
+source "$ROOT_DIR/tasks/50-extensions/provision_servers.sh"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -243,5 +246,74 @@ DOCKER_HAS_PORTAINER=1
 DOCKER_RUN_CALLS=0
 expect_fail run_portainer
 [[ "$DOCKER_RUN_CALLS" == "1" ]]
+
+DOCKER_VERSION=29.4.1
+DOCKER_HAS_PORTAINER=0
+DOCKER_RUN_ARGS=""
+docker() {
+  case "$1" in
+    version) echo "$DOCKER_VERSION" ;;
+    volume) echo portainer_data ;;
+    ps) ;;
+    run) DOCKER_RUN_ARGS="$*" ;;
+  esac
+}
+PORTAINER_BIND_ADDRESS=0.0.0.0
+PORTAINER_ALLOWED_IPS=""
+run_portainer
+[[ "$DOCKER_RUN_ARGS" == *"-p 127.0.0.1:9443:9443"* ]]
+[[ "$DOCKER_RUN_ARGS" != *"--admin-password-file"* ]]
+
+PORTAINER_ALLOWED_IPS="203.0.113.10"
+PORTAINER_ADMIN_PASSWORD="short"
+PORTAINER_ADMIN_PASSWORD_PATH="$TMP/portainer/admin_password"
+expect_fail run_portainer
+PORTAINER_ADMIN_PASSWORD="correct-horse-battery"
+run_portainer
+[[ "$DOCKER_RUN_ARGS" == *"-p 0.0.0.0:9443:9443"* ]]
+[[ "$DOCKER_RUN_ARGS" == *"-v $TMP/portainer/admin_password:/run/portainer/admin_password:ro"* ]]
+[[ "$DOCKER_RUN_ARGS" == *"portainer/portainer-ce:latest --admin-password-file /run/portainer/admin_password"* ]]
+[[ "$(cat "$TMP/portainer/admin_password")" == "correct-horse-battery" ]]
+[[ "$(stat -c '%a' "$TMP/portainer/admin_password")" == "600" ]]
+! grep -F "correct-horse-battery" "$LOG_FILE" >/dev/null || { echo "password leaked to log"; exit 1; }
+unset PORTAINER_ADMIN_PASSWORD PORTAINER_BIND_ADDRESS
+
+source "$ROOT_DIR/lib/ensure.sh"
+
+UFW_RELOADS=0
+ufw() { [[ "$1" == "reload" ]] && UFW_RELOADS=$((UFW_RELOADS + 1)); return 0; }
+UFW_AFTER_RULES="$TMP/after.rules"
+printf '*filter\nCOMMIT\n' > "$UFW_AFTER_RULES"
+ENABLE_PORTAINER=true
+PORTAINER_ALLOWED_IPS="203.0.113.10 198.51.100.0/24"
+ensure_portainer_firewall
+grep -Fx -- "-A DOCKER-USER -p tcp -m conntrack --ctstate DNAT --ctorigdstport 9443 --ctdir ORIGINAL -s 198.51.100.0/24 -j RETURN" "$UFW_AFTER_RULES" >/dev/null
+grep -Fx -- "-A DOCKER-USER -p tcp -m conntrack --ctstate DNAT --ctorigdstport 9443 --ctdir ORIGINAL -j DROP" "$UFW_AFTER_RULES" >/dev/null
+[[ "$UFW_RELOADS" == "1" ]]
+ensure_portainer_firewall
+[[ "$UFW_RELOADS" == "1" ]]
+PORTAINER_HTTP_PORT=9000
+ensure_portainer_firewall
+[[ "$UFW_RELOADS" == "2" ]]
+grep -Fx -- "-A DOCKER-USER -p tcp -m conntrack --ctstate DNAT --ctorigdstport 9000 --ctdir ORIGINAL -s 203.0.113.10 -j RETURN" "$UFW_AFTER_RULES" >/dev/null
+grep -Fx -- "-A DOCKER-USER -p tcp -m conntrack --ctstate DNAT --ctorigdstport 9000 --ctdir ORIGINAL -j DROP" "$UFW_AFTER_RULES" >/dev/null
+[[ "$(grep -c '^COMMIT$' "$UFW_AFTER_RULES")" == "2" ]]
+unset PORTAINER_HTTP_PORT
+PORTAINER_ALLOWED_IPS="203.0.113.10; reboot"
+expect_fail ensure_portainer_firewall
+PORTAINER_ALLOWED_IPS=""
+ensure_portainer_firewall
+! grep -F "DOCKER-USER" "$UFW_AFTER_RULES" >/dev/null || { echo "DOCKER-USER block not removed"; exit 1; }
+[[ "$UFW_RELOADS" == "3" ]]
+
+ensure_authorized_keys_file() { :; }
+deploy_keys_file="$TMP/authorized_keys"
+DEPLOY_AUTHORIZED_KEYS=$'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA api@one\n\n  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB api@two  '
+ensure_deploy_authorized_keys "$deploy_keys_file"
+ensure_deploy_authorized_keys "$deploy_keys_file"
+[[ "$(wc -l < "$deploy_keys_file")" == "2" ]]
+grep -Fx "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB api@two" "$deploy_keys_file" >/dev/null
+DEPLOY_AUTHORIZED_KEYS="not a key"
+expect_fail ensure_deploy_authorized_keys "$deploy_keys_file"
 
 echo "test_security_tasks.sh passed"
